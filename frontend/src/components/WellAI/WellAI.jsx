@@ -7,7 +7,8 @@ import "./WellAI.css";
 import icon from "../../assets/Images/icon.png";
 import aiImage from "../../assets/Images/aiImage.jpeg";
 
-
+const CHAT_API_URL =
+  import.meta.env.VITE_CHATBOT_API_URL || "http://127.0.0.1:5002/chat";
 
 export default function WellAI() {
   const [input, setInput] = useState("");
@@ -30,21 +31,42 @@ export default function WellAI() {
   }, [messages]);
 
   const sendMessage = async () => {
-    if (!input.trim()) return;
+    const trimmed = input.trim();
+    if (!trimmed || loading) return;
 
-    const userMsg = { sender: "user", text: input };
+    const history = messages.slice(-10).map((m) => ({
+      sender: m.sender,
+      text: m.text,
+    }));
+    const userMsg = { sender: "user", text: trimmed };
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setLoading(true);
 
     try {
-      const res = await fetch("http://127.0.0.1:5002/chat", {
+      const res = await fetch(CHAT_API_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: input }),
+        body: JSON.stringify({ message: trimmed, history }),
       });
 
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+
+      if (!res.ok) {
+        const errorText =
+          data.error || `Server error (${res.status}). Please try again.`;
+        setMessages((prev) => [
+          ...prev,
+          { sender: "bot", text: `⚠️ ${errorText}` },
+        ]);
+        return;
+      }
+
       const botMsg = {
         sender: "bot",
         text: data.reply || "Sorry, I couldn’t generate a response.",
@@ -62,10 +84,14 @@ export default function WellAI() {
   };
 
   const handleKeyPress = (e) => {
-    if (e.key === "Enter") sendMessage();
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
   };
 
   const clearChat = () => {
+    if (loading) return;
     setMessages([]);
   };
 
@@ -157,13 +183,14 @@ export default function WellAI() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyPress}
+            disabled={loading}
           />
           <button onClick={sendMessage} disabled={loading}>
             ➤
           </button>
         </div>
 
-        <button className="clear-btn" onClick={clearChat}>
+        <button className="clear-btn" onClick={clearChat} disabled={loading}>
           🧹 Clear Chat
         </button>
       </div>

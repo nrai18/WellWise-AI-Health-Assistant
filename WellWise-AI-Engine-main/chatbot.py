@@ -11,50 +11,111 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 
-
-USER_DATA_FILE = "user_data.txt"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+USER_DATA_FILE = os.path.join(BASE_DIR, "user_data.txt")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MAX_HISTORY_TURNS = 10
 
 GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY")
 if not GEMINI_API_KEY:
     raise ValueError("GOOGLE_API_KEY not found in environment variables")
 genai.configure(api_key=GEMINI_API_KEY)
 
+
+def _load_latest_user_context(file_path=USER_DATA_FILE):
+    """Load the most recent valid JSON health profile entry from user_data.txt."""
+    if not os.path.exists(file_path):
+        return None
+    with open(file_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+            if isinstance(entry, dict):
+                return entry.get("data", {})
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _format_history(history):
+    """Format recent conversation turns safely for prompt context."""
+    if not isinstance(history, list):
+        return ""
+    formatted = []
+    for item in history[-MAX_HISTORY_TURNS:]:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        sender = item.get("sender")
+        role = "User" if sender == "user" else "AI"
+        formatted.append(f"{role}: {text.strip()}")
+    return "\n".join(formatted)
+
+
+def _extract_reply_text(response):
+    """Safely extract text from a Gemini response without crashing on blocked/empty parts."""
+    try:
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    except ValueError:
+        pass
+
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        texts = [getattr(p, "text", "") for p in parts if isinstance(getattr(p, "text", None), str)]
+        joined = "".join(texts).strip()
+        if joined:
+            return joined
+    return ""
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
     try:
-        data = request.get_json()
-        user_message = data.get("message", "").strip()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Invalid JSON payload"}), 400
 
-        if not user_message:
+        raw_message = data.get("message")
+        if not isinstance(raw_message, str) or not raw_message.strip():
             return jsonify({"error": "Message is required"}), 400
+        user_message = raw_message.strip()
 
-     
-        context = None
-        if os.path.exists(USER_DATA_FILE):
-            with open(USER_DATA_FILE, "r") as f:
-                lines = f.readlines()
-                if lines:
-                    last_entry = json.loads(lines[-1].strip())
-                    context = last_entry.get("data", {})
+        context = _load_latest_user_context()
+        history_block = _format_history(data.get("history"))
 
+        system_instruction = (
+            "You are WellAI, a smart, empathetic health assistant. "
+            "Provide concise, actionable, evidence-aligned responses in clear bullet points. "
+            "If the user describes severe or emergency symptoms, advise seeking immediate medical care."
+        )
 
+        prompt_parts = [system_instruction]
         if context:
-            prompt = f"""You are a smart and kind health assistant.
-Here is the user's health profile and give the responses in concise bullet points straight to the point:
-{json.dumps(context, indent=2)}
+            prompt_parts.append(
+                f"User health profile:\n{json.dumps(context, indent=2)}"
+            )
+        if history_block:
+            prompt_parts.append(f"Recent conversation:\n{history_block}")
+        prompt_parts.append(f"User: {user_message}\nAI:")
+        prompt = "\n\n".join(prompt_parts)
 
-Now, respond to the user’s question in a helpful and personalized way.
-
-User: {user_message}
-AI:"""
-        else:
-            prompt = f"User: {user_message}\nAI:"
-
-       
-        model = genai.GenerativeModel("gemini-2.5-flash")
+        model = genai.GenerativeModel(MODEL_NAME)
         response = model.generate_content(prompt)
+        reply = _extract_reply_text(response)
+        if not reply:
+            return jsonify({"error": "Unable to generate a response right now. Please rephrase your question."}), 502
 
-        return jsonify({"reply": response.text.strip()})
+        return jsonify({"reply": reply})
     except Exception as e:
         print("Chatbot Error:", e)
         return jsonify({"error": str(e)}), 500
@@ -66,4 +127,5 @@ def home():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5002, debug=True)
+    port = int(os.getenv("CHATBOT_PORT", 5002))
+    app.run(host="0.0.0.0", port=port, debug=True)
